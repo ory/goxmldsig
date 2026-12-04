@@ -26,10 +26,16 @@ func runCanonicalizationTest(t *testing.T, canonicalizer Canonicalizer, xmlstr s
 	raw := etree.NewDocument()
 	err := raw.ReadFromString(xmlstr)
 	require.NoError(t, err)
+	before, err := raw.WriteToString()
+	require.NoError(t, err)
 
 	canonicalized, err := canonicalizer.Canonicalize(raw.Root())
 	require.NoError(t, err)
 	require.Equal(t, canonicalXmlstr, string(canonicalized))
+
+	after, err := raw.WriteToString()
+	require.NoError(t, err)
+	require.Equal(t, before, after, "Canonicalize must not modify its input")
 }
 
 func TestExcC14N10(t *testing.T) {

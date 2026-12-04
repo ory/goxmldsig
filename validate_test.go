@@ -358,9 +358,15 @@ func TestMapPathAndRemove(t *testing.T) {
 	require.NotNil(t, el)
 
 	path := mapPathToElement(doc.Root(), el)
-	removed := removeElementAtPath(doc.Root(), path)
-	require.True(t, removed)
+	copied := doc.Root().Copy()
+	found := elementAtPath(copied, path)
+	require.NotNil(t, found)
+	require.Equal(t, "RemoveMe", found.Tag)
+	require.NotSame(t, el, found)
+	require.Nil(t, elementAtPath(copied, []int{5}))
+	require.Nil(t, elementAtPath(copied, nil))
 
+	removeElement(el)
 	el, err = etreeutils.NSFindOne(doc.Root(), "x", "RemoveMe")
 	require.NoError(t, err)
 	require.Nil(t, el)

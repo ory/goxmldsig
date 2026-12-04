@@ -54,6 +54,7 @@ func MakeC14N10ExclusiveWithCommentsCanonicalizerWithPrefixList(prefixList strin
 
 // Canonicalize transforms the input Element into a serialized XML document in canonical form.
 func (c *c14N10ExclusiveCanonicalizer) Canonicalize(el *etree.Element) ([]byte, error) {
+	el = el.Copy()
 	err := etreeutils.TransformExcC14n(el, c.prefixList, c.comments)
 	if err != nil {
 		return nil, err

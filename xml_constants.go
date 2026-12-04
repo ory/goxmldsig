@@ -52,6 +52,39 @@ const (
 	ECDSASHA512SignatureMethod = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512"
 )
 
+// XMLDSigMore2026Namespace is the namespace defined by
+// draft-eastlake-rfc9231bis-xmlsec-uris-11. It contains the ML-DSA signature
+// method identifiers and the SignatureContext element.
+const XMLDSigMore2026Namespace = "http://www.w3.org/2026/08/xmldsig-more#"
+
+// ML-DSA signature methods (FIPS 204, pure mode), defined in
+// draft-eastlake-rfc9231bis-xmlsec-uris-11, Section 3.3.15. Signing and
+// verifying with them requires Go 1.27 or later.
+const (
+	MLDSA44SignatureMethod = XMLDSigMore2026Namespace + "ml-dsa-44"
+	MLDSA65SignatureMethod = XMLDSigMore2026Namespace + "ml-dsa-65"
+	MLDSA87SignatureMethod = XMLDSigMore2026Namespace + "ml-dsa-87"
+)
+
+// SignatureContextTag is the child of SignatureMethod, in the
+// XMLDSigMore2026Namespace, that carries the base64 encoded context string of
+// an ML-DSA signature (draft-eastlake-rfc9231bis-xmlsec-uris-11, Section
+// 3.3.17).
+const SignatureContextTag = "SignatureContext"
+
+const (
+	signatureContextPrefix    = "dsig-more26"
+	maxSignatureContextLength = 255
+)
+
+func isMLDSASignatureMethod(algorithmID string) bool {
+	switch algorithmID {
+	case MLDSA44SignatureMethod, MLDSA65SignatureMethod, MLDSA87SignatureMethod:
+		return true
+	}
+	return false
+}
+
 // Well-known signature algorithms
 const (
 	// Supported canonicalization algorithms

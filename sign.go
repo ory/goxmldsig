@@ -26,6 +26,19 @@ type SigningContext struct {
 	Prefix        string
 	Canonicalizer Canonicalizer
 
+	// SignatureContext is the context string of ML-DSA signatures, at most
+	// 255 octets. A non-empty context is written to a SignatureContext
+	// element (draft-eastlake-rfc9231bis-xmlsec-uris-11, Section 3.3.17).
+	// Signature methods without a context string reject a non-empty one.
+	SignatureContext string
+
+	// XPathFilters, if not empty, adds an XML-Signature XPath Filter 2.0
+	// transform before the enveloped signature transform. It excludes the
+	// elements it selects from the digest, such as a signature that is added
+	// to the document after this one. See XPathFilter for the supported
+	// subset.
+	XPathFilters []XPathFilter
+
 	// KeyStore is mutually exclusive with signer and certs
 	signer crypto.Signer
 	certs  [][]byte
@@ -77,7 +90,23 @@ func (ctx *SigningContext) getPublicKeyAlgorithm() x509.PublicKeyAlgorithm {
 	return x509.UnknownPublicKeyAlgorithm
 }
 
+// mldsaSignatureMethod returns the ML-DSA signature method of the signer, or
+// false if the context does not sign with an ML-DSA key.
+func (ctx *SigningContext) mldsaSignatureMethod() (string, bool) {
+	if ctx.KeyStore != nil || ctx.signer == nil {
+		return "", false
+	}
+	return mldsaSignatureMethodForKey(ctx.signer.Public())
+}
+
 func (ctx *SigningContext) SetSignatureMethod(algorithmID string) error {
+	if isMLDSASignatureMethod(algorithmID) {
+		if method, _ := ctx.mldsaSignatureMethod(); method != algorithmID {
+			return fmt.Errorf("SignatureMethod %s is incompatible with the signing key", algorithmID)
+		}
+		return nil
+	}
+
 	info, ok := signatureMethodsByIdentifier[algorithmID]
 	if !ok {
 		return fmt.Errorf("unknown SignatureMethod: %s", algorithmID)
@@ -131,6 +160,26 @@ func (ctx *SigningContext) signDigest(digest []byte) ([]byte, error) {
 	}
 }
 
+// sign signs data with the signature method of the context. ML-DSA signs data
+// itself; the other signature methods sign its digest.
+func (ctx *SigningContext) sign(data []byte) ([]byte, error) {
+	if _, ok := ctx.mldsaSignatureMethod(); ok {
+		return signMLDSA(ctx.signer, data, ctx.SignatureContext)
+	}
+
+	if ctx.SignatureContext != "" {
+		return nil, errors.New("signature context requires an ML-DSA signing key")
+	}
+
+	hash := ctx.Hash.New()
+	_, err := hash.Write(data)
+	if err != nil {
+		return nil, err
+	}
+
+	return ctx.signDigest(hash.Sum(nil))
+}
+
 func (ctx *SigningContext) getCerts() ([][]byte, error) {
 	if ctx.KeyStore != nil {
 		if cs, ok := ctx.KeyStore.(X509ChainStore); ok {
@@ -159,7 +208,29 @@ func (ctx *SigningContext) constructSignedInfo(el *etree.Element, enveloped bool
 		return nil, errors.New("unsupported signature method")
 	}
 
-	digest, err := ctx.digest(el)
+	if ctx.SignatureContext != "" && !isMLDSASignatureMethod(signatureMethodIdentifier) {
+		return nil, fmt.Errorf("SignatureMethod %s does not take a signature context", signatureMethodIdentifier)
+	}
+	if len(ctx.SignatureContext) > maxSignatureContextLength {
+		return nil, fmt.Errorf("signature context exceeds %d octets", maxSignatureContextLength)
+	}
+
+	digested := el
+	if len(ctx.XPathFilters) > 0 {
+		err := validateXPathFilterNamespaces(ctx.XPathFilters)
+		if err != nil {
+			return nil, err
+		}
+		subtracted, err := selectXPathFilters(el, ctx.XPathFilters)
+		if err != nil {
+			return nil, err
+		}
+		if len(subtracted) > 0 {
+			digested = removeSubtrees(el, subtracted)
+		}
+	}
+
+	digest, err := ctx.digest(digested)
 	if err != nil {
 		return nil, err
 	}
@@ -176,6 +247,12 @@ func (ctx *SigningContext) constructSignedInfo(el *etree.Element, enveloped bool
 	// /SignedInfo/SignatureMethod
 	signatureMethod := ctx.createNamespacedElement(signedInfo, SignatureMethodTag)
 	signatureMethod.CreateAttr(AlgorithmAttr, signatureMethodIdentifier)
+	if ctx.SignatureContext != "" {
+		signatureContext := signatureMethod.CreateElement(SignatureContextTag)
+		signatureContext.Space = signatureContextPrefix
+		signatureContext.CreateAttr("xmlns:"+signatureContextPrefix, XMLDSigMore2026Namespace)
+		signatureContext.SetText(base64.StdEncoding.EncodeToString([]byte(ctx.SignatureContext)))
+	}
 
 	// /SignedInfo/Reference
 	reference := ctx.createNamespacedElement(signedInfo, ReferenceTag)
@@ -189,6 +266,9 @@ func (ctx *SigningContext) constructSignedInfo(el *etree.Element, enveloped bool
 
 	// /SignedInfo/Reference/Transforms
 	transforms := ctx.createNamespacedElement(reference, TransformsTag)
+	if len(ctx.XPathFilters) > 0 {
+		ctx.createXPathFilterTransform(transforms)
+	}
 	if enveloped {
 		envelopedTransform := ctx.createNamespacedElement(transforms, TransformTag)
 		envelopedTransform.CreateAttr(AlgorithmAttr, EnvelopedSignatureAltorithmId.String())
@@ -256,12 +336,12 @@ func (ctx *SigningContext) ConstructSignature(el *etree.Element, enveloped bool)
 		return nil, err
 	}
 
-	digest, err := ctx.digest(detatchedSignedInfo)
+	canonicalSignedInfo, err := ctx.Canonicalizer.Canonicalize(detatchedSignedInfo)
 	if err != nil {
 		return nil, err
 	}
 
-	rawSignature, err := ctx.signDigest(digest)
+	rawSignature, err := ctx.sign(canonicalSignedInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -303,6 +383,10 @@ func (ctx *SigningContext) SignEnveloped(el *etree.Element) (*etree.Element, err
 }
 
 func (ctx *SigningContext) GetSignatureMethodIdentifier() string {
+	if method, ok := ctx.mldsaSignatureMethod(); ok {
+		return method
+	}
+
 	algo := ctx.getPublicKeyAlgorithm()
 
 	if ident, ok := signatureMethodIdentifiers[algo][ctx.Hash]; ok {
@@ -321,14 +405,13 @@ func (ctx *SigningContext) GetDigestAlgorithmIdentifier() string {
 // Useful for signing query string (including DEFLATED AuthnRequest) when
 // using HTTP-Redirect to make a signed request.
 // See 3.4.4.1 DEFLATE Encoding of https://docs.oasis-open.org/security/saml/v2.0/saml-bindings-2.0-os.pdf
+//
+// An ML-DSA signing key signs content itself, with the context's
+// SignatureContext.
 func (ctx *SigningContext) SignString(content string) ([]byte, error) {
-	hash := ctx.Hash.New()
-	if ln, err := hash.Write([]byte(content)); err != nil {
-		return nil, fmt.Errorf("error calculating hash: %v", err)
-	} else if ln < 1 {
+	if content == "" {
 		return nil, fmt.Errorf("zero length hash")
 	}
-	digest := hash.Sum(nil)
 
-	return ctx.signDigest(digest)
+	return ctx.sign([]byte(content))
 }
