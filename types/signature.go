@@ -49,9 +49,21 @@ type CanonicalizationMethod struct {
 	Algorithm string   `xml:"Algorithm,attr"`
 }
 
+// SignatureContext carries the base64 encoded context string of a signature
+// method that takes one (draft-eastlake-rfc9231bis-xmlsec-uris-11, Section
+// 3.3.17).
+type SignatureContext struct {
+	XMLName xml.Name `xml:"http://www.w3.org/2026/08/xmldsig-more# SignatureContext"`
+	Data    string   `xml:",chardata"`
+}
+
 type SignatureMethod struct {
 	XMLName   xml.Name `xml:"http://www.w3.org/2000/09/xmldsig# SignatureMethod"`
 	Algorithm string   `xml:"Algorithm,attr"`
+
+	// SignatureContexts holds every SignatureContext child, so that a
+	// validator can reject more than one.
+	SignatureContexts []SignatureContext `xml:"http://www.w3.org/2026/08/xmldsig-more# SignatureContext"`
 }
 
 type SignedInfo struct {

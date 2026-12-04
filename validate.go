@@ -28,6 +28,14 @@ type ValidationContext struct {
 	CertificateStore X509CertificateStore
 	IdAttribute      string
 	Clock            *Clock
+
+	// SignatureContext, if not nil, is the context string that ML-DSA
+	// signatures must have been created with. A signature is then invalid if
+	// its SignatureContext element carries a different value, or is absent
+	// while this context is not empty. If nil, the context carried in the
+	// SignatureContext element is used, or the empty string if there is none
+	// (draft-eastlake-rfc9231bis-xmlsec-uris-11, Section 3.3.17).
+	SignatureContext *string
 }
 
 func NewDefaultValidationContext(certificateStore X509CertificateStore) *ValidationContext {
@@ -296,6 +304,42 @@ func (ctx *ValidationContext) verifySignedInfo(sig *types.Signature, canonicaliz
 	return nil
 }
 
+// signatureContext returns the context string to verify an ML-DSA signature
+// with, following the processing rules of
+// draft-eastlake-rfc9231bis-xmlsec-uris-11, Section 3.3.17.
+func (ctx *ValidationContext) signatureContext(method *types.SignatureMethod) (string, error) {
+	var carried *string
+	switch len(method.SignatureContexts) {
+	case 0:
+	case 1:
+		decoded, err := base64.StdEncoding.DecodeString(
+			whiteSpace.ReplaceAllString(method.SignatureContexts[0].Data, ""))
+		if err != nil {
+			return "", errors.New("Could not decode SignatureContext")
+		}
+		if len(decoded) > maxSignatureContextLength {
+			return "", fmt.Errorf("SignatureContext exceeds %d octets", maxSignatureContextLength)
+		}
+		s := string(decoded)
+		carried = &s
+	default:
+		return "", errors.New("SignatureMethod has more than one SignatureContext")
+	}
+
+	switch {
+	case ctx.SignatureContext == nil:
+		if carried == nil {
+			return "", nil
+		}
+		return *carried, nil
+	case carried == nil && *ctx.SignatureContext != "":
+		return "", errors.New("Missing SignatureContext")
+	case carried != nil && *carried != *ctx.SignatureContext:
+		return "", errors.New("SignatureContext does not match the expected context")
+	}
+	return *ctx.SignatureContext, nil
+}
+
 func (ctx *ValidationContext) validateSignature(el *etree.Element, sig *signature, cert *x509.Certificate) (*etree.Element, error) {
 
 	// Actually verify the 'SignedInfo' was signed by a trusted source
@@ -311,8 +355,14 @@ func (ctx *ValidationContext) validateSignature(el *etree.Element, sig *signatur
 	}
 
 	algo, ok := x509SignatureAlgorithmByIdentifier[signatureMethod]
-	if !ok {
+	isMLDSA := isMLDSASignatureMethod(signatureMethod)
+	if !ok && !isMLDSA {
 		return nil, errors.New("Unknown signature method: " + signatureMethod)
+	}
+
+	// draft-eastlake-rfc9231bis-xmlsec-uris-11, Section 3.3.17.
+	if !isMLDSA && len(sig.SignedInfo.SignatureMethod.SignatureContexts) > 0 {
+		return nil, errors.New("SignatureContext is not allowed with signature method " + signatureMethod)
 	}
 
 	if sig.SignatureValue == nil {
@@ -325,9 +375,20 @@ func (ctx *ValidationContext) validateSignature(el *etree.Element, sig *signatur
 		return nil, errors.New("Could not decode signature")
 	}
 
-	err = cert.CheckSignature(algo, canonicalSignedInfoBytes, decodedSignature)
-	if err != nil {
-		return nil, err
+	if isMLDSA {
+		signatureContext, err := ctx.signatureContext(&sig.SignedInfo.SignatureMethod)
+		if err != nil {
+			return nil, err
+		}
+		err = verifyMLDSA(cert, signatureMethod, canonicalSignedInfoBytes, decodedSignature, signatureContext)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		err = cert.CheckSignature(algo, canonicalSignedInfoBytes, decodedSignature)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// only use the verified canonicalSignedInfoBytes
