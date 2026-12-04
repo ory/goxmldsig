@@ -26,6 +26,13 @@ type SigningContext struct {
 	Prefix        string
 	Canonicalizer Canonicalizer
 
+	// XPathFilters, if not empty, adds an XML-Signature XPath Filter 2.0
+	// transform before the enveloped signature transform. It excludes the
+	// elements it selects from the digest, such as a signature that is added
+	// to the document after this one. See XPathFilter for the supported
+	// subset.
+	XPathFilters []XPathFilter
+
 	// KeyStore is mutually exclusive with signer and certs
 	signer crypto.Signer
 	certs  [][]byte
@@ -131,6 +138,17 @@ func (ctx *SigningContext) signDigest(digest []byte) ([]byte, error) {
 	}
 }
 
+// sign signs the digest of data with the signature method of the context.
+func (ctx *SigningContext) sign(data []byte) ([]byte, error) {
+	hash := ctx.Hash.New()
+	_, err := hash.Write(data)
+	if err != nil {
+		return nil, err
+	}
+
+	return ctx.signDigest(hash.Sum(nil))
+}
+
 func (ctx *SigningContext) getCerts() ([][]byte, error) {
 	if ctx.KeyStore != nil {
 		if cs, ok := ctx.KeyStore.(X509ChainStore); ok {
@@ -159,7 +177,22 @@ func (ctx *SigningContext) constructSignedInfo(el *etree.Element, enveloped bool
 		return nil, errors.New("unsupported signature method")
 	}
 
-	digest, err := ctx.digest(el)
+	digested := el
+	if len(ctx.XPathFilters) > 0 {
+		err := validateXPathFilterNamespaces(ctx.XPathFilters)
+		if err != nil {
+			return nil, err
+		}
+		subtracted, err := selectXPathFilters(el, ctx.XPathFilters)
+		if err != nil {
+			return nil, err
+		}
+		if len(subtracted) > 0 {
+			digested = removeSubtrees(el, subtracted)
+		}
+	}
+
+	digest, err := ctx.digest(digested)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +222,9 @@ func (ctx *SigningContext) constructSignedInfo(el *etree.Element, enveloped bool
 
 	// /SignedInfo/Reference/Transforms
 	transforms := ctx.createNamespacedElement(reference, TransformsTag)
+	if len(ctx.XPathFilters) > 0 {
+		ctx.createXPathFilterTransform(transforms)
+	}
 	if enveloped {
 		envelopedTransform := ctx.createNamespacedElement(transforms, TransformTag)
 		envelopedTransform.CreateAttr(AlgorithmAttr, EnvelopedSignatureAltorithmId.String())
@@ -256,12 +292,12 @@ func (ctx *SigningContext) ConstructSignature(el *etree.Element, enveloped bool)
 		return nil, err
 	}
 
-	digest, err := ctx.digest(detatchedSignedInfo)
+	canonicalSignedInfo, err := ctx.Canonicalizer.Canonicalize(detatchedSignedInfo)
 	if err != nil {
 		return nil, err
 	}
 
-	rawSignature, err := ctx.signDigest(digest)
+	rawSignature, err := ctx.sign(canonicalSignedInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -322,13 +358,9 @@ func (ctx *SigningContext) GetDigestAlgorithmIdentifier() string {
 // using HTTP-Redirect to make a signed request.
 // See 3.4.4.1 DEFLATE Encoding of https://docs.oasis-open.org/security/saml/v2.0/saml-bindings-2.0-os.pdf
 func (ctx *SigningContext) SignString(content string) ([]byte, error) {
-	hash := ctx.Hash.New()
-	if ln, err := hash.Write([]byte(content)); err != nil {
-		return nil, fmt.Errorf("error calculating hash: %v", err)
-	} else if ln < 1 {
+	if content == "" {
 		return nil, fmt.Errorf("zero length hash")
 	}
-	digest := hash.Sum(nil)
 
-	return ctx.signDigest(digest)
+	return ctx.sign([]byte(content))
 }
